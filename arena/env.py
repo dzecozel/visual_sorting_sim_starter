@@ -18,7 +18,12 @@ from isaaclab.sensors import Camera, CameraCfg
 from isaacsim.core.simulation_manager import SimulationManager
 
 from .layout import REPO_ROOT, load_arena_config, generate_episode_spec
-from .robot_mount import RobotMountConfig, load_robot_config, validate_robot_config
+from .robot_mount import (
+    RobotMountConfig,
+    load_robot_config,
+    validate_instantiated_robot,
+    validate_robot_config,
+)
 from .referee import ArenaReferee
 
 
@@ -30,14 +35,15 @@ def _cfg(cls, **kwargs):
 
 
 class SortingArenaEnv:
-    """Standard competition simulation environment for Dual-Arm Visual Sorting Line.
+    """Standard competition simulation environment (Isaac Sim backend) for Dual-Arm Visual Sorting Line.
 
-    This environment provides ONLY:
-      - Standard 1200x600 mm competition table, zones, 18 small blocks, 3 wood bars,
+    Provides ONLY:
+      - Standard 1200x600 mm competition table, zones, 18 Duplo small blocks, 3 wood bars,
         3 open blue bins with matte inner-bottom stickers, 3 slots, and optional final-round obstacle.
-      - Generic dual-arm mounting interface via `robot_config.yaml` (URDF or USD).
-      - Rule-compliant observation API (`get_observations()` returns ONLY wrist cameras + encoders).
-      - Post-episode automatic referee (`evaluate()`).
+      - Generic dual-arm mounting interface via `robot_config.yaml` (URDF or USD) with runtime compliance checks.
+      - Competition joint velocity limits (J1-J3 <= 180 deg/s, J4-J7 <= 225 deg/s) enforced in control & actuator.
+      - Rule-compliant observation API (`get_observations()` returns ONLY 2 wrist cameras + encoders).
+      - Automatic 300 s cutoff referee (`evaluate()`) using filtered left-vs-right arm contact force matrix.
 
     No perception, grasping, inverse kinematics, or motion-planning algorithms are included.
     """
@@ -53,10 +59,16 @@ class SortingArenaEnv:
         self.layout, self.catalog = load_arena_config()
         self.device = device
         self.dt = float(self.layout["physics"]["dt"])
+        self.time_limit_s = float(self.layout.get("rules", {}).get("time_limit_s", 300.0))
+        self._max_arm_vel_rad_s = [
+            math.radians(float(v)) for v in self.layout["robot_mount_zones"]["max_joint_vel_deg_s"]
+        ]
         self.robot_cfg: RobotMountConfig | None = None
 
         if robot_config_path is not None:
             self.robot_cfg = load_robot_config(robot_config_path)
+            if self.robot_cfg.asset_type == "mjcf":
+                raise ValueError("MJCF (.xml) models are supported on the MuJoCo backend (`--backend mujoco`).")
             errs = validate_robot_config(self.robot_cfg, self.layout)
             if errs:
                 raise ValueError("Invalid robot_config.yaml:\n  - " + "\n  - ".join(errs))
@@ -91,10 +103,13 @@ class SortingArenaEnv:
         self._materials: dict[tuple[float, float, float], UsdShade.Material] = {}
         self.bodies: dict[str, RigidObject] = {}
         self.robots: list[Articulation] = []
+        self._arm_joint_indices: list[list[int]] = []
+        self._last_cmd_targets: list[torch.Tensor] = []
         self.wrist_cameras: dict[str, Camera] = {}
         self.spectator_cameras: dict[str, Camera] = {}
         self.contacts: dict[str, Any] = {}
         self.elapsed_time_s = 0.0
+        self._episode_active = False
 
         self._build_table_and_markings()
         self._build_parts_and_fixtures()
@@ -103,6 +118,8 @@ class SortingArenaEnv:
         self._build_spectator_cameras()
 
         self.sim.reset()
+        if self.robot_cfg is not None:
+            self._verify_and_limit_mounted_robots(self.robot_cfg)
         self._init_spectator_poses()
         self._init_contact_views()
         self._initial_bin_xy = [list(c) for c in self.layout["bins"]["centers"]]
@@ -117,13 +134,16 @@ class SortingArenaEnv:
         self.spec = generate_episode_spec(self.layout, self.catalog, seed=seed, mode=mode, stage=stage)
         self.referee = ArenaReferee(self.layout, self.spec)
         self.elapsed_time_s = 0.0
+        self._episode_active = False
 
         zero_vel = torch.zeros((1, 6), device=self.device)
+        self._last_cmd_targets = []
         for robot in self.robots:
             q = robot.data.default_joint_pos.clone()
             v = robot.data.default_joint_vel.clone()
             robot.write_joint_state_to_sim(q, v)
             robot.set_joint_position_target(q)
+            self._last_cmd_targets.append(q[0].clone())
 
         for item in self.spec["objects"]:
             pose = torch.tensor([[*item["position"], *item["quaternion_wxyz"]]], dtype=torch.float32, device=self.device)
@@ -150,8 +170,10 @@ class SortingArenaEnv:
             self.bodies["obstacle"].write_root_velocity_to_sim(zero_vel)
 
         settle_steps = int(round(float(self.layout["physics"]["settle_seconds"]) / self.dt))
-        self._step_physics(settle_steps, render=True)
+        self._step_physics(settle_steps, render=True, track_referee=False)
         self.elapsed_time_s = 0.0
+        self._episode_active = True
+        self._snapshot_referee_state()
         return self.get_observations()
 
     def get_observations(self) -> dict[str, Any]:
@@ -193,12 +215,13 @@ class SortingArenaEnv:
         substeps: int = 1,
         render: bool = True,
     ) -> dict[str, Any]:
-        """Apply joint position targets (clamped to competition speed limits) and advance physics."""
+        """Apply joint position targets (rate-limited to J1-J3<=180 deg/s, J4-J7<=225 deg/s) and advance physics."""
+        requested: list[torch.Tensor | None] = [None] * len(self.robots)
         for idx, cmd in enumerate((left_joint_target, right_joint_target)):
             if idx >= len(self.robots) or cmd is None:
                 continue
             robot = self.robots[idx]
-            tgt = robot.data.joint_pos[0].clone()
+            tgt = self._last_cmd_targets[idx].clone()
             if isinstance(cmd, dict):
                 for jname, jval in cmd.items():
                     if jname in robot.joint_names:
@@ -206,10 +229,9 @@ class SortingArenaEnv:
             else:
                 arr = np.asarray(cmd, dtype=np.float32).reshape(-1)
                 tgt[: len(arr)] = torch.tensor(arr, device=self.device)
-            robot.set_joint_position_target(tgt.unsqueeze(0))
+            requested[idx] = tgt
 
-        self._step_physics(substeps, render=render)
-        self._update_referee_monitors()
+        self._step_physics(max(1, int(substeps)), render=render, requested_targets=requested, track_referee=True)
         return self.get_observations() if render else {"sim_time_s": float(self.elapsed_time_s)}
 
     def render_spectator_views(self) -> dict[str, np.ndarray]:
@@ -225,17 +247,103 @@ class SortingArenaEnv:
         return imgs
 
     def evaluate(self, handover_verified_bars: set[str] | None = None) -> dict[str, Any]:
-        """Compute official competition score (call ONLY after episode ends for self-testing)."""
-        obj_states = {}
+        """Compute official competition score (uses frozen 300 s state if episode timed out)."""
+        obj_states, obj_vels, bin_pos = self._read_scene_truth()
+        return self.referee.evaluate(
+            obj_states,
+            bin_pos,
+            self.elapsed_time_s,
+            handover_verified_bars=handover_verified_bars,
+            object_velocities=obj_vels,
+        )
+
+    # ------------------------------------------------------------------
+    # Internal Scene Construction & Verification
+    # ------------------------------------------------------------------
+    def _read_scene_truth(self) -> tuple[dict[str, tuple[list[float], list[float]]], dict[str, list[float]], list[list[float]]]:
+        obj_states: dict[str, tuple[list[float], list[float]]] = {}
+        obj_vels: dict[str, list[float]] = {}
         for item in self.spec["objects"]:
             st = self.bodies[item["id"]].data.root_state_w[0].detach().cpu().numpy()
             obj_states[item["id"]] = (st[:3].tolist(), st[3:7].tolist())
+            obj_vels[item["id"]] = st[7:10].tolist()
         bin_pos = [self.bodies[f"bin_{i}"].data.root_state_w[0, :3].detach().cpu().tolist() for i in range(3)]
-        return self.referee.evaluate(obj_states, bin_pos, self.elapsed_time_s, handover_verified_bars)
+        return obj_states, obj_vels, bin_pos
 
-    # ------------------------------------------------------------------
-    # Internal Scene Construction
-    # ------------------------------------------------------------------
+    def _snapshot_referee_state(self) -> None:
+        if not self._episode_active:
+            return
+        obj_states, obj_vels, bin_pos = self._read_scene_truth()
+        self.referee.record_state(
+            obj_states,
+            bin_pos,
+            self.elapsed_time_s,
+            object_velocities=obj_vels,
+        )
+
+    def _verify_and_limit_mounted_robots(self, cfg: RobotMountConfig) -> None:
+        self._arm_joint_indices = []
+        all_errors: list[str] = []
+        for idx, side in enumerate(("left", "right")):
+            robot = self.robots[idx]
+            jnames = list(robot.joint_names)
+            bnames = list(robot.body_names)
+
+            measured_reach: float | None = None
+            if cfg.asset_type == "usd":
+                flange = cfg.flange_link or cfg.cameras[f"wrist_{side}"].parent_link
+                if flange in bnames and all(jn in jnames for jn in cfg.arm_joint_names):
+                    measured_reach = self._measure_usd_flange_reach(robot, cfg.arm_joint_names, flange, idx)
+
+            all_errors.extend(
+                validate_instantiated_robot(jnames, bnames, cfg, self.layout, side=side, measured_reach_m=measured_reach)
+            )
+            if not all_errors:
+                arm_idxs = [jnames.index(jn) for jn in cfg.arm_joint_names]
+                self._arm_joint_indices.append(arm_idxs)
+                # Enforce physics-level velocity limits on the 7 arm joints
+                if hasattr(robot, "write_joint_velocity_limit_to_sim"):
+                    try:
+                        vel_lim = torch.tensor([self._max_arm_vel_rad_s], dtype=torch.float32, device=self.device)
+                        robot.write_joint_velocity_limit_to_sim(vel_lim, joint_ids=arm_idxs)
+                    except Exception:
+                        pass
+
+        if all_errors:
+            raise ValueError("Instantiated robot failed competition compliance checks:\n  - " + "\n  - ".join(all_errors))
+
+    def _measure_usd_flange_reach(self, robot: Articulation, arm_joint_names: list[str], flange_link: str, idx: int) -> float:
+        """Estimate max base-to-flange Euclidean distance for USD robots via joint-limit FK sampling."""
+        jnames = list(robot.joint_names)
+        arm_ids = [jnames.index(jn) for jn in arm_joint_names]
+        flange_idx = robot.body_names.index(flange_link)
+        base_pos = robot.data.root_pos_w[0].detach().cpu().numpy()
+
+        q_orig = robot.data.joint_pos.clone()
+        v_zero = torch.zeros_like(robot.data.joint_vel)
+        limits = robot.data.soft_joint_pos_limits[0, arm_ids].detach().cpu().numpy()
+        lows = np.clip(limits[:, 0], -math.pi, math.pi)
+        highs = np.clip(limits[:, 1], -math.pi, math.pi)
+        rng = np.random.default_rng(12345 + idx)
+        samples = [np.zeros(len(arm_ids)), lows, highs, 0.5 * (lows + highs)]
+        samples.extend(rng.uniform(lows, highs) for _ in range(96))
+
+        best = 0.0
+        for qs in samples:
+            q_test = q_orig.clone()
+            for k, jid in enumerate(arm_ids):
+                q_test[0, jid] = float(qs[k])
+            robot.write_joint_state_to_sim(q_test, v_zero)
+            self.sim.forward()
+            robot.update(self.dt)
+            fpos = robot.data.body_pos_w[0, flange_idx].detach().cpu().numpy()
+            best = max(best, float(np.linalg.norm(fpos - base_pos)))
+
+        robot.write_joint_state_to_sim(q_orig, v_zero)
+        self.sim.forward()
+        robot.update(self.dt)
+        return best
+
     def _bind_color(self, prim, color: list[float]) -> None:
         key = tuple(round(float(c), 4) for c in color)
         if key not in self._materials:
@@ -422,7 +530,6 @@ class SortingArenaEnv:
                 REPO_ROOT / "assets/stickers/slot_marker.png",
             )
 
-        # Final-stage foam obstacle cylinder (parked underground when stage == 'prelim')
         obs_cfg = self.layout["obstacle_region"]
         init_pos = self.spec["obstacle"]["position"] if self.spec["obstacle"] else [0.0, 0.0, -5.0]
         self._rigid_root("/World/Obstacle/Pillar", init_pos, [1, 0, 0, 0], float(obs_cfg["pillar_mass"]))
@@ -452,6 +559,7 @@ class SortingArenaEnv:
             spawner_cls = sim_utils.UsdFileCfg
             spawn_kwargs = dict(usd_path=str(cfg.asset_path), activate_contact_sensors=True)
 
+        vel_limit_map = {jn: vel for jn, vel in zip(cfg.arm_joint_names, self._max_arm_vel_rad_s)}
         bases = [
             ("left", cfg.left_base_xy, cfg.left_base_yaw_deg, cfg.default_left_arm_pos),
             ("right", cfg.right_base_xy, cfg.right_base_yaw_deg, cfg.default_right_arm_pos),
@@ -463,10 +571,13 @@ class SortingArenaEnv:
             q_init.update(zip(cfg.gripper_joint_names, cfg.default_gripper_pos))
             yaw = math.radians(yaw_deg)
             actuators = {
-                "arm": ImplicitActuatorCfg(
+                "arm": _cfg(
+                    ImplicitActuatorCfg,
                     joint_names_expr=cfg.arm_joint_names,
                     stiffness=cfg.arm_stiffness,
                     damping=cfg.arm_damping,
+                    velocity_limit_sim=vel_limit_map,
+                    velocity_limit=vel_limit_map,
                 )
             }
             if cfg.gripper_joint_names:
@@ -576,8 +687,30 @@ class SortingArenaEnv:
                 convention="ros",
             )
 
-    def _step_physics(self, steps: int, render: bool = False) -> None:
+    def _apply_rate_limited_targets(self, requested_targets: list[torch.Tensor | None]) -> None:
+        for idx, req in enumerate(requested_targets):
+            if req is None or idx >= len(self.robots):
+                continue
+            prev = self._last_cmd_targets[idx]
+            nxt = req.clone()
+            if idx < len(self._arm_joint_indices):
+                for k, jid in enumerate(self._arm_joint_indices[idx]):
+                    max_step = self._max_arm_vel_rad_s[k] * self.dt
+                    delta = torch.clamp(req[jid] - prev[jid], -max_step, max_step)
+                    nxt[jid] = prev[jid] + delta
+            self._last_cmd_targets[idx] = nxt
+            self.robots[idx].set_joint_position_target(nxt.unsqueeze(0))
+
+    def _step_physics(
+        self,
+        steps: int,
+        render: bool = False,
+        requested_targets: list[torch.Tensor | None] | None = None,
+        track_referee: bool = False,
+    ) -> None:
         for _ in range(steps):
+            if requested_targets is not None:
+                self._apply_rate_limited_targets(requested_targets)
             for r in self.robots:
                 r.write_data_to_sim()
             self.sim.step(render=False)
@@ -586,6 +719,12 @@ class SortingArenaEnv:
                 r.update(self.dt)
             for b in self.bodies.values():
                 b.update(self.dt)
+            if track_referee and self._episode_active:
+                self._update_referee_monitors()
+                if not self.referee._deadline_frozen and self.elapsed_time_s >= self.time_limit_s - 1e-9:
+                    self._snapshot_referee_state()
+        if track_referee and self._episode_active and not self.referee._deadline_frozen:
+            self._snapshot_referee_state()
         if render:
             self._update_wrist_cameras()
             self.sim.render()
@@ -593,7 +732,10 @@ class SortingArenaEnv:
     def _update_referee_monitors(self) -> None:
         inter_f = 0.0
         if "inter_robot" in self.contacts:
-            inter_f = float(self.contacts["inter_robot"].get_net_contact_forces(dt=self.dt).abs().max().item())
+            # Use filtered contact force matrix (Robot_0 <-> Robot_1 ONLY), never unfiltered net contact force.
+            mat = self.contacts["inter_robot"].get_contact_force_matrix(dt=self.dt)
+            if mat.numel() > 0:
+                inter_f = float(torch.linalg.norm(mat, dim=-1).max().item())
         bin_shift = max(
             math.hypot(
                 float(self.bodies[f"bin_{i}"].data.root_state_w[0, 0]) - self._initial_bin_xy[i][0],
@@ -607,4 +749,4 @@ class SortingArenaEnv:
                 float(self.bodies["obstacle"].data.root_state_w[0, 0]) - self._initial_obs_xy[0],
                 float(self.bodies["obstacle"].data.root_state_w[0, 1]) - self._initial_obs_xy[1],
             )
-        self.referee.update_contacts(inter_f, bin_shift, obs_shift)
+        self.referee.update_contacts(inter_f, bin_shift, obs_shift, elapsed_time_s=self.elapsed_time_s)

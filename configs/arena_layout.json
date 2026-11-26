@@ -76,6 +76,9 @@
     "settle_seconds": 2.0,
     "friction": 1.2
   },
+  "rules": {
+    "time_limit_s": 300.0
+  },
   "spectator_cameras": {
     "overview": {
       "width": 1280,
